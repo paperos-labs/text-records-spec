@@ -1,10 +1,10 @@
-text/records; v=1.0; format=transitional; US=TAB,US; RS=RS,LF; GS=GS,LF,LF; NUL=\N,NAK; SUB=^,SUB; SCHEMA=https://example.invalid/additional-schema
+text/records; v=1.0; format=transitional; US=TAB,US; RS=RS,LF; GS=GS,LF,LF; NUL=\N,ESC; SUB=^,SUB; SCHEMA=https://example.invalid/additional-schema
 # People table
 person
 name	age	location	tags
 utf8	u7	utf8	list<ascii,:>
 AJ	40	Provo, UT	friend:father:hero
-Grace	\N	Provo, UT	
+Grace	\N	Provo, UT	
 
 
 # Files table - bin column

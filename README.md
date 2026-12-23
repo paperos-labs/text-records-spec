@@ -1,9 +1,57 @@
 # text/records
 
-DRAFT v1.0 — open decisions collected in §12.
+A delimiter-separated format for tables, built on the ASCII Information
+Separators. No quoting, no escaping — the claimed bytes are banned from
+text data, and every group carries its own schema (column names and types)
+in-band.
 
-`text/records` (working name: **records**) is a delimiter-separated data
-format for tables, built on the ASCII Information Separators:
+The specification is the rest of this file (§1–§13). Sample files in both
+wire formats are in [examples/](examples/), byte-verified.
+
+## The idea in one paragraph
+
+Units (cells) are separated by US (0x1F); records (rows) are terminated by
+RS (0x1E); groups (tables) are terminated by GS (0x1D). A group is a type
+name, a column-names record, a column-types record (`utf8`, `ascii`,
+`u<n>`/`i<n>`, `bin`, `list<T,C>`), then data records. Binary data is
+`0x`-prefixed hex; a missing value is a unit that is exactly ESC (0x1B),
+written `\N`+ESC in the visible transitional format. Two wire formats
+encode the same data: `transitional` adds TAB/LF decorations and the
+visible `\N`+ESC null form so files stay readable in standard editors, and
+`pure` is minimal bytes for machines.
+
+## Byte policy at a glance
+
+Six rules decide what every C0 byte may do; §2 has the full claim table
+(including DEL 0x7F, which is not a C0).
+
+1. **NUL (0x00) is banned.** Claimed exclusively. It never appears as a
+   stream byte in v1.0 — it is legal only decoded from `0x` hex (§3),
+   because it is end-of-string to C-family tools.
+2. **ESC (0x1B) is claimed non-exclusively.** It is ordinary data — ANSI
+   colour and log sequences round-trip verbatim — and it is the null
+   marker only when a unit's entire content is exactly ESC or `\N`+ESC
+   (§6). Nothing inside a longer unit is special.
+3. **SUB (0x1A) and FS–US (0x1C–0x1F) are claimed exclusively.** They may
+   never appear in a text unit in either wire format: US, RS, GS are
+   structural; FS is claimed but not structural in v1.0; SUB is the
+   substitution marker (§8). SUB replaces itself — a SUB found in text is a
+   no-op, there is nothing left to distinguish it from.
+4. **TAB–CR (0x09–0x0D) are greenlit for application use.** TAB, LF, VT,
+   FF, and CR are legal data. TAB decorates US and LF ends records and
+   groups in transitional; CR is tolerated from CRLF-saved files. Outside
+   those roles they are plain data (§7).
+5. **Every other C0 is undefined for now.** 0x01–0x06, BS (0x08), and
+   0x0E–0x19 have no v1.0 role. They are still claimed as reserved — writers
+   must not emit them in text, readers substitute SUB on sight (§8) — so a
+   future version can give one a role without breaking existing readers;
+   that version declares a new `v=`. BEL (0x07) is the one deliberate
+   exception: it is permitted as data, because a beep is harmless.
+6. **The null marker is `\N`+ESC; `\N`+NAK (0x15) is an alternative.**
+   Writers emit ESC. A file may declare `NUL=\N,NAK` to use the older NAK
+   form; readers accept it only when declared (§6).
+
+## Levels and design constraints
 
 | Level | Separator | Spreadsheet analogy |
 |-------|-----------|---------------------|
@@ -12,8 +60,8 @@ format for tables, built on the ASCII Information Separators:
 | Group | GS (0x1D) | tab / sheet |
 | File | (EOF) | workbook file |
 
-Because the reserved bytes cannot appear in text data, the format needs no
-quoting and no escaping — the two features that make CSV ambiguous,
+Because the claimed bytes cannot appear in text data (§2), the format needs
+no quoting and no escaping — the two features that make CSV ambiguous,
 injection-prone, and parser-hostile. Each group carries its own schema
 (column names and types) in-band. Binary data is hex-encoded (`0x…`).
 There are two wire formats: `transitional` (visible in any standard editor)
@@ -26,11 +74,16 @@ Design constraints, deliberate:
 - Schema travels with the data: names and types are records in the group.
 - Lenient reads for malformed bytes (§8), strict writes.
 
+## Status
+
+Draft v1.0. Open decisions are collected in [§12](#12-open-decisions).
+
 ## 1. Terminology
 
 A **file** is the completeness boundary: everything needed to represent the
 data is in the file. More data means more groups (or more files) — there is
-no container level above groups. FS (0x1C) is reserved and carries no
+no container level above groups. FS (0x1C) is claimed exclusively and
+has no structural meaning in v1.0.
 structural meaning in v1.0.
 
 A **group** is one logical table: a type name, a two-record header (column
@@ -40,14 +93,29 @@ A **record** is one or more **units**. A unit is text or binary.
 
 ## 2. Control characters
 
-### The reserved set
+### What is claimed, and how
 
 The format claims **0x00–0x06, 0x08, 0x0E–0x1A, 0x1C–0x1F**, plus **DEL
-(0x7F)**. No byte in this set may appear in a text unit as data, in either wire
-format: readers substitute SUB on sight (§8), writers hex-encode such
-bytes in a `bin` column. Most set members have no v1.0 role — they are
-soft-reserved for future use, and a future version that assigns one a role
-declares a new `v=`.
+(0x7F)**. A claim is one of two kinds:
+
+- **exclusive** — the byte may never appear in a text unit in either wire
+  format. Readers substitute SUB on sight (§8); writers hex-encode such
+  bytes into a `bin` column.
+- **non-exclusive** — the byte carries a meaning in exactly one position
+  and is verbatim data everywhere else.
+
+| Claim | Bytes | Rule |
+|-------|-------|------|
+| exclusive | **NUL (0x00)** | banned outright (§3) |
+| exclusive | **SUB (0x1A)**, **FS–US (0x1C–0x1F)** | never data; GS/RS/US structural, FS claimed but not structural in v1.0, SUB the substitution marker (§8) |
+| exclusive | **DEL (0x7F)** | never data (not a C0; stated for completeness) |
+| non-exclusive | **ESC (0x1B)** | null only when it is the entire unit (§6); otherwise verbatim text |
+| greenlit | **TAB–CR (0x09–0x0D)** | legal application data; TAB/LF/CR also carry transitional decoration (§7) |
+| greenlit | **BEL (0x07)** | legal data; a beep is harmless |
+| undefined for now | **0x01–0x06, BS (0x08), 0x0E–0x19** | no v1.0 role — claimed as reserved so a future version can assign one; that version declares a new `v=` |
+
+SUB substitutes for itself: a SUB found in text is a no-op, there is
+nothing left to distinguish it from (§8).
 
 The line is drawn at legitimate use: a byte is claimed only when it has no
 useful job in data. What is left claims the bytes that hide, get eaten, or
@@ -64,18 +132,19 @@ hijack:
   them on serial lines.
 - **NUL (0x00) is blacklisted** — end-of-string to C-family tools.
 
-Deliberately outside the set:
+Why ESC is claimed only non-exclusively: ANSI-colored terminal and log text
+legitimately contains ESC sequences, and banning it would force real data
+into hex. A viewer that executes data as terminal commands has a viewer bug,
+not a format bug. The parser never decodes escape sequences, so ESC in text
+is always verbatim data; only a whole-unit ESC (or `\N`+ESC) is the null
+marker (§6).
 
-- **BEL (0x07)** — left out on purpose; a beep is harmless, and it is the
-  fun one.
-- **ESC (0x1B)** — left in place: ANSI-colored terminal and log text
-  legitimately contains ESC sequences, and banning them would force real
-  data into hex. A viewer that executes data as terminal commands is a
-  viewer bug, not a format bug.
-- Also permitted: TAB (0x09), LF (0x0A), VT (0x0B), FF (0x0C), CR (0x0D,
-  tolerated in transitional — §7), and everything above C0 except DEL.
+TAB–CR are greenlit because they are the whitespace applications actually
+produce: TAB for alignment, LF for lines, CR tolerated from CRLF-saved files
+(§7). VT and FF are legal but rarely seen. BEL is permitted on purpose — a
+beep is harmless, and it is the fun one.
 
-Use care with the permitted ones: BEL beeps, FF pages some viewers, VT
+Use care with the greenlit ones: BEL beeps, FF pages some viewers, VT
 nudges the cursor, ESC sequences steer terminals. Line-splitting tools
 (e.g. Python's `splitlines`) treat VT (0x0B) and FF (0x0C) as line
 boundaries — a minority-tool hazard, tolerated.
@@ -84,19 +153,21 @@ boundaries — a minority-tool hazard, tolerated.
 
 | Byte | Name | Role |
 |------|------|------|
-| 0x00 | NUL | blacklisted — legal only decoded from `0x` hex (§3) |
+| 0x00 | NUL | banned — legal only decoded from `0x` hex (§3) |
 | 0x09 | TAB | decoration before US (transitional only, §7) |
 | 0x0A | LF | structural line ending (transitional only); data in pure |
 | 0x0D | CR | tolerated before ignored LF (transitional, §7); data otherwise |
-| 0x15 | NAK | null marker when it is an entire unit (§6); transitional face `\N` |
+| 0x15 | NAK | alternative null marker, only when declared `NUL=\N,NAK` (§6); otherwise reserved with no role |
 | 0x1A | SUB | substitution marker (default) |
-| 0x1C | FS | soft-reserved — not structural in v1.0 |
+| 0x1B | ESC | text data (ANSI sequences verbatim); a unit that is exactly ESC or `\N`+ESC is null (§6) |
+| 0x1C | FS | claimed exclusively — no v1.0 role, not structural |
 | 0x1D | GS | group terminator |
 | 0x1E | RS | record terminator |
 | 0x1F | US | unit separator |
 
 NUL and FS never appear as literal stream bytes in v1.0: NUL only decoded
-from `0x` hex binary (§3); FS is soft-reserved like the rest of the set.
+from `0x` hex binary (§3); FS is claimed but unassigned, like the rest of
+the undefined range.
 
 **SUB** must not be TAB, LF, CR, ESC, or any byte of the reserved set:
 a substitution must never introduce structure or display semantics.
@@ -140,10 +211,12 @@ group := typename RS names RS types record* GS
 
 - **Declaration** — the first line, LF-terminated, exactly one per file:
 
-      text/records; v=1.0; format=transitional; US=TAB,US; RS=RS,LF; GS=GS,LF,LF; NUL=\N,NAK; SUB=^,SUB; SCHEMA=https://example.invalid/additional-schema
+      text/records; v=1.0; format=transitional; US=TAB,US; RS=RS,LF; GS=GS,LF,LF; NUL=\N,ESC; SUB=^,SUB; SCHEMA=https://example.invalid/additional-schema
 
   - `v` is required. An unknown major version ⇒ hard error; minor/patch ⇒ ignore.
   - `format` is `transitional` (default) or `pure` (§7).
+  - `NUL=` names the null marker: `\N,ESC` (default) or the alternative
+    `\N,NAK` (§6).
   - Unknown parameters: ignore (forward compatibility).
   - Parameters are `key=value`; whitespace around `;` and `=` is tolerated;
     a value splits on its first `=` and must not contain `;` (percent-encode
@@ -196,45 +269,54 @@ not schema violations.
 `u7` — the design's worked example — is an unsigned integer whose value
 fits in 7 bits (0–127): `40` conforms, `200` is a hard error.
 
-### Null: NAK, shown as `\N`
+### Null: ESC (standard), NAK (alternative)
 
-A data unit whose entire content is the single byte NAK (0x15) is **null**
-— no value — and is valid for every column type. Null short-circuits type
-conformance: a null unit is never a type error.
+A data unit whose entire content is the single byte ESC (0x1B) — or the
+three bytes `\N`+ESC (0x5C 0x4E 0x1B) — is **null**, no value, and is
+valid for every column type. Null short-circuits type conformance: a null
+unit is never a type error. These two exact byte patterns are the only
+marker meaning; everything else is text, verbatim. Readers accept both
+patterns in both formats. Writers: transitional emits `\N`+ESC (visible
+in editors), pure emits bare ESC (minimal).
 
-In transitional format the null is written `\N` + NAK: the two printable
-characters `\N` are decoration before the NAK, exactly like TAB before US
-(§7). Readers strip exactly one `\N` before each NAK; writers emit one. In
-pure format the null is the bare NAK byte.
+The parser never decodes escape sequences. ESC inside a longer unit is
+always verbatim text — ANSI colors and truncated fragments round-trip
+untouched — and `\N` is marker material only when the unit is exactly
+`\N`+ESC. Classification is whole-unit exact matching: nothing is
+stripped, nothing is transformed.
 
 Null is distinct from the empty unit, which remains a real value:
 
-| Column type | empty unit | null (NAK) |
-|-------------|------------|------------|
+| Column type | empty unit | null |
+|-------------|------------|------|
 | `utf8` / `ascii` | empty string `""` | null |
 | `u<n>` / `i<n>` | invalid | null |
 | `bin` | invalid — `0x` is the empty value | null |
 | `list<T,C>` | empty list | null |
 
-- NAK is a reserved byte (§2): it is the null marker only when it is an
-  entire unit. A NAK anywhere else in text is substituted (§8).
-- Because the marker is a control byte, literal `\N` is ordinary text in
-  both formats — no reserved-prefix cost, unlike `0x` (§3). In transitional,
-  `\N` is stripped only when immediately followed by NAK, which text data
-  can never contain, so stripping is unambiguous.
+- Accepted loss: a text value that is exactly ESC — or exactly `\N`+ESC —
+  is unrepresentable (it reads as null). Both values are degenerate: a
+  lone ESC is a truncated-sequence artifact, not data.
+- ESC stays permitted text (§2): the claim is non-exclusive.
+- **NAK (0x15) is the alternative marker, not the standard one.** Writers
+  emit ESC. A file that declares `NUL=\N,NAK` (§4) uses `\N`+NAK instead;
+  readers honour it only when declared. An undeclared NAK in text is
+  substituted like the rest of its undefined range (§8). Marker detection
+  runs before substitution, so a whole-unit NAK in a `NUL=\N,NAK` file is
+  null, not a SUB.
 - Null is unit-level. List elements have no null; an empty element is `""`.
 - Null applies to data records only. The type-name, names, and types
-  records are text like any other: `\N` in them is ordinary text, and NAK
-  is substituted (§2, §8).
+  records are text like any other: ESC and `\N` in them are ordinary text.
 
-Why NAK, and not a printable marker or an empty cell? Real data contains
+Why ESC, and not a printable marker or an empty cell? Real data contains
 words — see the "Christopher Null problem,"
-https://www.wired.com/2015/11/null/ — and a printable marker like `\N`
-would have to be reserved, making that exact text unrepresentable. NAK is
-not a word and cannot occur in text at all, so null collides with nothing.
-The `\N` face borrows the NULL marker from MySQL's mysqldump and
-PostgreSQL's pg_dump text-format COPY, and makes the invisible control
-byte visible in editors — the same job TAB does for US in transitional.
+https://www.wired.com/2015/11/null/ — and a printable marker would have to
+be reserved, making that exact text unrepresentable. ESC is inert on its
+own — an introducer with no body is a no-op — and 0x1B sits immediately
+before the Information Separators (0x1C–0x1F), keeping the null marker at
+the separator family's doorstep. The `\N` prefix borrows the NULL marker
+from MySQL's mysqldump and PostgreSQL's pg_dump text-format COPY and makes
+the invisible control byte visible in editors.
 
 ### Integers
 
@@ -248,7 +330,7 @@ byte visible in editors — the same job TAB does for US in transitional.
   no `-0` (zero has one representation), no thousands separators, no hex,
   no exponents.
 - Out of range ⇒ hard error (subject to OPEN #2 strictness).
-- An empty unit is not a valid integer; null (NAK, above) is how a cell
+- An empty unit is not a valid integer; null (ESC, above) is how a cell
   says "no value".
 
 ### `list<T,C>`
@@ -266,7 +348,7 @@ byte visible in editors — the same job TAB does for US in transitional.
 - The value is parsed by splitting on `C`. Empty elements are preserved:
   `a::b` is three elements (`a`, ``, `b`); a trailing separator yields a
   trailing empty element.
-- An empty unit is the empty list; null (NAK, above) is unit-level only.
+- An empty unit is the empty list; null (ESC, above) is unit-level only.
 - `T` is `utf8`, `ascii`, `u<n>`, or `i<n>` in v1.0. Nested lists and
   `list<bin,…>` are deferred to v1.1 (OPEN #5).
 
@@ -297,9 +379,6 @@ Decorations, all ignorable by readers:
 - One TAB immediately before each US is decoration. Readers strip exactly
   one TAB before each US; writers emit one. A unit whose data ends with TAB
   is written with two (`data<TAB><TAB><US>` decodes to `data<TAB>`).
-- One `\N` immediately before each NAK null marker is decoration. Readers
-  strip exactly one `\N` before each NAK; writers emit one. The null in
-  pure format is the bare NAK byte (§6).
 - One LF immediately after each RS, and `GS LF LF` after each group
   (`GS=GS,LF,LF`): the LF ending the GS's own line, then a blank line so
   groups are visually separated in editors. Readers ignore the LF after
@@ -310,8 +389,9 @@ Decorations, all ignorable by readers:
 - Comments and blank lines (§9) are skipped.
 
 TAB is decoration only before US. A TAB before RS, or anywhere else, is
-data. Likewise `\N` is decoration only before NAK; anywhere else it is
-text.
+data. `\N` is not decoration at all — it is marker material: a unit is
+null only when its entire content is exactly ESC or `\N`+ESC (§6), so
+`\N` anywhere else is text, and nothing is ever stripped.
 
 Writers must not emit LF inside unit text — it is parseable, but it breaks
 the line-oriented tools that motivated this format. Readers treat it as
@@ -329,7 +409,7 @@ data.
 ## 8. Substitution — the lossy safety net
 
 If a reader encounters a reserved-set byte (§2) inside unit text
-(outside hex-encoded binary, and outside a bare NAK null marker, §6), it
+(outside hex-encoded binary, and outside null markers, §6), it
 replaces the byte with SUB (default 0x1A) and continues. This is
 recovery for malformed input, not a feature:
 
@@ -389,16 +469,16 @@ Lenient:
 ## 11. Examples
 
 Logical view (decorations hidden; `<us>` = US, `<rs>` = RS, `<gs>` = GS,
-`<nak>` = NAK null marker):
+`<null>` = null — a unit that is exactly ESC or `\N`+ESC, §6):
 
 ```
-text/records; v=1.0; format=transitional; US=TAB,US; RS=RS,LF; GS=GS,LF,LF; NUL=\N,NAK; SUB=^,SUB; SCHEMA=https://example.invalid/additional-schema
+text/records; v=1.0; format=transitional; US=TAB,US; RS=RS,LF; GS=GS,LF,LF; NUL=\N,ESC; SUB=^,SUB; SCHEMA=https://example.invalid/additional-schema
 # People table
 person<rs>
 name<us>age<us>location<us>tags<rs>
 utf8<us>u7<us>utf8<us>list<ascii,:><rs>
 AJ<us>40<us>Provo, UT<us>friend:father:hero<rs>
-Grace<us><nak><us>Provo, UT<us><rs>
+Grace<us><null><us>Provo, UT<us><rs>
 <gs>
 # Files table — bin column
 files<rs>
@@ -408,11 +488,11 @@ logo.png<us>0x89504e470d0a1a0a<rs>
 <gs>
 ```
 
-Grace's age is null — a bare NAK in pure format, `\N`+NAK in transitional;
+Grace's age is null — bare ESC in pure format, `\N`+ESC in transitional;
 her tags unit is empty (the empty list).
 
-Real bytes: `examples/example-transitional.tr` (TAB before every US, `\N`
-before every null, LF after every RS, GS LF LF after each group) and
+Real bytes: `examples/example-transitional.tr` (TAB before every US,
+`\N`+ESC nulls, LF after every RS, GS LF LF after each group) and
 `examples/example-pure.tr` (same data, minimal bytes).
 
 Pure view of the first group — declaration line, then raw bytes with no
@@ -420,18 +500,20 @@ decorations:
 
 ```
 text/records; v=1.0; format=pure
-person<rs>name<us>age<us>location<us>tags<rs>utf8<us>u7<us>utf8<us>list<ascii,:><rs>AJ<us>40<us>Provo, UT<us>friend:father:hero<rs>Grace<us><nak><us>Provo, UT<us><rs><gs>…
+person<rs>name<us>age<us>location<us>tags<rs>utf8<us>u7<us>utf8<us>list<ascii,:><rs>AJ<us>40<us>Provo, UT<us>friend:father:hero<rs>Grace<us><null><us>Provo, UT<us><rs><gs>…
 ```
 
 ## 12. Open decisions
 
 1. **Declaration character parameters.** `US=TAB,US; RS=RS,LF;
-   GS=GS,LF,LF; NUL=\N,NAK` document decorations that `format=` already
+   GS=GS,LF,LF; NUL=\N,ESC` document decorations that `format=` already
    fixes. Keep them as documentation, or drop them and keep only `SUB=`
    when non-default? Also: what does `SUB=^` mean — a display alias for
    viewers (e.g. render 0x1A as `^Z`), or a wire token? And the null
    parameter is named `NUL` while §2's NUL is the 0x00 character — two
-   meanings, one name; `NULL=\N,NAK` (or `NAK=`) would disambiguate.
+   meanings, one name; `NULL=\N,ESC` (or `ESC=`) would disambiguate.
+   `NUL=\N,NAK` is the alternative from the pre-ESC draft — keep it as a
+   compatibility option or drop it?
    Recommendation: drop per-character params in v1.0; `^Z`-style rendering
    is a viewer concern.
 2. **Strictness.** Draft says readers hard-error on type violations and
@@ -456,9 +538,8 @@ person<rs>name<us>age<us>location<us>tags<rs>utf8<us>u7<us>utf8<us>list<ascii,:>
    or error) vs lenient (invalid hex ⇒ treat as text)? Recommendation:
    strict — one rule, no surprises.
 
-Resolved: null semantics — a bare NAK unit (shown `\N`+NAK in
-transitional) is the null marker for every type; the empty unit stays a
-real value (§6).
+Resolved: null semantics — a unit that is exactly ESC (or `\N`+ESC) is
+the null marker for every type; the empty unit stays a real value (§6).
 
 ## 13. Prior art and rationale
 
@@ -474,14 +555,18 @@ real value (§6).
   metadata; here the schema is two records in the group — self-contained,
   no sidecar files, no version handshake.
 - Hex over base64: visibility, greppability, compressibility.
-- NULL is NAK (0x15) — a control byte that can never occur in text — with
-  `\N` as its visible transitional face, borrowing the marker MySQL's
-  mysqldump and PostgreSQL's pg_dump use in text-format COPY. Never the
-  word `null`, never an empty cell: empty stays a value and null stays
-  explicit, so neither a surname nor a sentinel word can be mistaken for
-  missing data (the "Christopher Null problem," §6).
+- NULL is ESC (0x1B) — inert on its own, and adjacent to the Information
+  Separators (0x1C–0x1F). A unit that is exactly ESC or `\N`+ESC is null;
+  `\N`+NAK (0x15) is the alternative spelling from the pre-ESC draft,
+  honoured only when the declaration asks for it (§6). The `\N` prefix
+  borrows the marker MySQL's mysqldump and PostgreSQL's pg_dump use in
+  text-format COPY and keeps null visible in editors.
+  Never the word `null`, never an empty cell: empty stays a value and null
+  stays explicit, so neither a surname nor a sentinel word can be mistaken
+  for missing data (the "Christopher Null problem," §6).
 - The reserved set (0x00–0x06, 0x08, 0x0E–0x1A, 0x1C–0x1F, 0x7F) claims
   the bytes with no legitimate job that hide, get eaten, or hijack — BS and
   DEL erase on some displays, DC1/DC3 are flow control, NUL truncates C
   tools. Bytes with real use stay out: BEL beeps harmlessly, ESC carries
-  ANSI color.
+  ANSI color. The members of the set with no v1.0 role are claimed anyway,
+  so a later version can assign them one without breaking readers.
